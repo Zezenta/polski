@@ -1,0 +1,868 @@
+#!/usr/bin/env python3
+"""polski: the brain of an Omarchy plugin for learning Polish.
+
+Standard library only. The bar widget just reads
+~/.local/state/polski/state.json and calls this command.
+
+  polski status                 refresh state.json and print it
+  polski challenge [--force]    post a micro-challenge (unless you are busy)
+  polski reveal                 show the answer to the pending challenge
+  polski rate again|hard|good   self-rate the pending challenge
+  polski skip                   drop the pending challenge without rating it
+  polski say [text]             speak the pending phrase (or any text)
+  polski rec toggle|start|stop|cancel   answer out loud (active mode)
+  polski mode active|quiet|auto|toggle
+  polski next                   change the phrase shown in the bar
+  polski add "Polish" "English" [pronunciation]
+  polski stats
+"""
+
+import datetime as dt
+import difflib
+import fcntl
+import hashlib
+import json
+import os
+import random
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+HOME = Path.home()
+PROJECT = Path(os.path.realpath(__file__)).parent
+CONFIG_DIR = HOME / ".config" / "polski"
+STATE_DIR = HOME / ".local" / "state" / "polski"
+CACHE_DIR = HOME / ".cache" / "polski"
+CONFIG_PATH = CONFIG_DIR / "config.json"
+STATE_PATH = STATE_DIR / "state.json"
+DB_PATH = STATE_DIR / "progress.db"
+LOCK_PATH = STATE_DIR / ".lock"
+REC_WAV = STATE_DIR / "answer.wav"
+REC_PID = STATE_DIR / "rec.pid"
+NOTIFY_ID = STATE_DIR / "notify.id"
+
+DEFAULT_CONFIG = {
+    "travel_date": None,            # "YYYY-MM-DD": shows a countdown
+    "mode": "auto",                 # auto | active | quiet  (auto: laptop = quiet)
+    "gender": None,                  # "m" | "f" | null (show both forms)
+    "interval_minutes": 45,          # minutes of ACTIVE use between challenges
+    "new_per_day": 6,
+    "notify": True,
+    "openai": {
+        "transcribe_model": "gpt-4o-transcribe",
+        "grade_model": "gpt-5-mini",
+        "tts_model": "gpt-4o-mini-tts",
+        "tts_voice": "coral",
+    },
+}
+
+MAX_REC_SECONDS = 12
+SELF = str(HOME / ".local" / "bin" / "polski")
+
+
+# ---------------------------------------------------------------- utilidades
+
+def now():
+    return time.time()
+
+
+def today():
+    return dt.date.today().isoformat()
+
+
+def load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def write_json_atomic(path, data):
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1))
+    os.replace(tmp, path)
+
+
+def config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    user = load_json(CONFIG_PATH, {})
+    for k, v in user.items():
+        if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+            cfg[k].update(v)
+        else:
+            cfg[k] = v
+    return cfg
+
+
+def save_config_key(key, value):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    user = load_json(CONFIG_PATH, {})
+    user[key] = value
+    write_json_atomic(CONFIG_PATH, user)
+
+
+def is_laptop():
+    ps = Path("/sys/class/power_supply")
+    try:
+        return any((p / "type").read_text().strip() == "Battery" for p in ps.iterdir())
+    except OSError:
+        return False
+
+
+def effective_mode(cfg):
+    m = {"activo": "active", "discreto": "quiet"}.get(cfg.get("mode"), cfg.get("mode", "auto"))
+    if m in ("active", "quiet"):
+        return m
+    return "quiet" if is_laptop() else "active"
+
+
+def api_key():
+    key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if key:
+        return key
+    for env in (PROJECT / ".env", CONFIG_DIR / ".env"):
+        try:
+            for line in env.read_text().splitlines():
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[7:]
+                if line.startswith("OPENAI_API_KEY="):
+                    return line.split("=", 1)[1].strip().strip("'\"")
+        except OSError:
+            pass
+    return ""
+
+
+def run_quiet(argv, timeout=5):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+class Lock:
+    def __enter__(self):
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.f = open(LOCK_PATH, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+# ---------------------------------------------------------------- mazo + SRS
+
+def deck():
+    data = load_json(PROJECT / "deck.json", {"cards": []})
+    cards = list(data.get("cards", []))
+    cards += load_json(CONFIG_DIR / "custom.json", [])
+    return cards, data.get("legend", "")
+
+
+def card_by_id(cid):
+    for c in deck()[0]:
+        if c["id"] == cid:
+            return c
+    return None
+
+
+def variant(card, cfg):
+    """Polish text and pronunciation for the configured gender."""
+    g = cfg.get("gender")
+    if g == "f" and card.get("pl_f"):
+        return card["pl_f"], card.get("pron_f", card.get("pron", "")), []
+    alts = [card["pl_f"]] if card.get("pl_f") else []
+    if g == "m":
+        alts = []
+    return card["pl"], card.get("pron", ""), alts
+
+
+def db():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    con.executescript("""
+      CREATE TABLE IF NOT EXISTS cards(
+        id TEXT PRIMARY KEY, reps INT DEFAULT 0, lapses INT DEFAULT 0,
+        ease REAL DEFAULT 2.5, interval REAL DEFAULT 0, due REAL DEFAULT 0,
+        introduced TEXT, last_seen REAL DEFAULT 0, best INT DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS log(
+        at REAL, day TEXT, card TEXT, kind TEXT, rating TEXT,
+        score INT, heard TEXT, mode TEXT);
+    """)
+    return con
+
+
+def schedule(row, rating):
+    """SM-2 simplificado, con pasos cortos al principio (los retos llegan cada ~45 min)."""
+    reps, ease, ivl, lapses = row["reps"], row["ease"], row["interval"], row["lapses"]
+    hour, day = 3600, 86400
+    if rating == "again":
+        lapses += 1
+        reps = 0
+        ease = max(1.3, ease - 0.2)
+        ivl = 0
+        due = now() + 40 * 60
+    elif rating == "hard":
+        ease = max(1.3, ease - 0.15)
+        ivl = max(ivl * 1.2, 0.15)
+        due = now() + ivl * day
+        reps += 1
+    else:
+        reps += 1
+        if reps == 1:
+            ivl = 3 * hour / day
+        elif reps == 2:
+            ivl = 1
+        elif reps == 3:
+            ivl = 3
+        else:
+            ivl = ivl * ease
+        due = now() + ivl * day
+    return dict(reps=reps, ease=ease, interval=ivl, lapses=lapses, due=due)
+
+
+def pick_card(con, cfg):
+    cards, _ = deck()
+    known = {r["id"]: r for r in con.execute("SELECT * FROM cards")}
+    valid = {c["id"] for c in cards}
+    due = [r for r in known.values() if r["id"] in valid and r["due"] <= now()]
+    if due:
+        due.sort(key=lambda r: r["due"])
+        return due[0]["id"], "review"
+    new_today = con.execute(
+        "SELECT COUNT(*) FROM cards WHERE introduced=?", (today(),)).fetchone()[0]
+    if new_today < int(cfg.get("new_per_day", 6)):
+        for c in cards:
+            if c["id"] not in known:
+                return c["id"], "new"
+    learned = [r for r in known.values() if r["id"] in valid]
+    if learned:
+        # extra practice: the weakest cards and the ones not seen for longest
+        learned.sort(key=lambda r: (r["ease"] + r["reps"] * 0.3, r["last_seen"]))
+        return random.choice(learned[:5])["id"], "review"
+    return cards[0]["id"], "new"
+
+
+def stats(con):
+    total = len(deck()[0])
+    learned = con.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
+    solid = con.execute("SELECT COUNT(*) FROM cards WHERE reps>=3").fetchone()[0]
+    due = con.execute("SELECT COUNT(*) FROM cards WHERE due<=?", (now(),)).fetchone()[0]
+    done_today = con.execute(
+        "SELECT COUNT(*) FROM log WHERE day=? AND kind!='skip'", (today(),)).fetchone()[0]
+    spoken = con.execute(
+        "SELECT COUNT(*) FROM log WHERE score IS NOT NULL").fetchone()[0]
+    days = {r[0] for r in con.execute("SELECT DISTINCT day FROM log WHERE kind!='skip'")}
+    streak, d = 0, dt.date.today()
+    if d.isoformat() not in days:
+        d -= dt.timedelta(days=1)
+    while d.isoformat() in days:
+        streak += 1
+        d -= dt.timedelta(days=1)
+    return dict(total=total, learned=learned, solid=solid, due=due,
+                today=done_today, spoken=spoken, streak=streak)
+
+
+# ---------------------------------------------------------------- estado para el widget
+
+def read_state():
+    return load_json(STATE_PATH, {})
+
+
+def card_view(card, cfg):
+    pl, pron, alts = variant(card, cfg)
+    return dict(id=card["id"], pl=pl, alts=alts, en=card.get("en") or card.get("es", ""), pron=pron,
+                note=card.get("note", ""), flex=bool(card.get("flex")))
+
+
+def refresh_state(patch=None):
+    cfg = config()
+    st = read_state()
+    if patch:
+        st.update(patch)
+    con = db()
+    try:
+        st["stats"] = stats(con)
+        if not st.get("featured") or not card_by_id(st["featured"].get("id", "")):
+            row = con.execute(
+                "SELECT id FROM cards ORDER BY last_seen DESC LIMIT 1").fetchone()
+            c = card_by_id(row["id"]) if row else deck()[0][0]
+            st["featured"] = card_view(c, cfg)
+        else:
+            st["featured"] = card_view(card_by_id(st["featured"]["id"]), cfg)
+        if st.get("pending"):
+            c = card_by_id(st["pending"]["id"])
+            if c:
+                st["pending"].update(card_view(c, cfg))
+            else:
+                st["pending"] = None
+    finally:
+        con.close()
+    try:
+        travel = dt.date.fromisoformat(cfg["travel_date"])
+        st["days_left"] = (travel - dt.date.today()).days
+    except (ValueError, KeyError, TypeError):
+        st["days_left"] = None
+    st["mode"] = effective_mode(cfg)
+    st["mode_setting"] = cfg.get("mode", "auto")
+    st["has_key"] = bool(api_key())
+    st["interval_minutes"] = int(cfg.get("interval_minutes", 45))
+    st["legend"] = deck()[1]
+    st.setdefault("pending", None)
+    st.setdefault("recording", False)
+    st.setdefault("busy", "")
+    st.setdefault("last_result", None)
+    # a dead recorder must not leave the widget red
+    if st.get("recording") and not rec_pid_alive():
+        st["recording"] = False
+    st["updated"] = now()
+    write_json_atomic(STATE_PATH, st)
+    return st
+
+
+# ---------------------------------------------------------------- notificaciones / audio
+
+def notify(title, body="", actions=(), urgency="low", sticky=False):
+    if not config().get("notify", True):
+        return
+    argv = ["omarchy-notification-send", "--app-name", "Polski", "-g", "󰗊",
+            "-u", urgency, "-p"]
+    try:
+        argv += ["-r", NOTIFY_ID.read_text().strip() or "0"]
+    except OSError:
+        pass
+    if sticky:
+        argv.append("--sticky")
+    argv += [title, body]
+    for label, words in actions:
+        argv += ["--action", label, *words]
+    r = run_quiet(argv)
+    if r is None or r.returncode != 0:
+        r = run_quiet(["notify-send", "-a", "Polski", "-p", title, body])
+    if r is not None and r.stdout.strip().isdigit():
+        NOTIFY_ID.write_text(r.stdout.strip())
+
+
+def dismiss_notification():
+    try:
+        nid = int(NOTIFY_ID.read_text().strip())
+    except (OSError, ValueError):
+        return
+    run_quiet(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+               "--object-path", "/org/freedesktop/Notifications",
+               "--method", "org.freedesktop.Notifications.CloseNotification", str(nid)])
+
+
+def chime(name):
+    for base in ("/usr/share/sounds/freedesktop/stereo",):
+        p = Path(base) / f"{name}.oga"
+        if p.exists():
+            subprocess.Popen(["pw-play", "--volume", "0.4", str(p)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+
+
+def play(path):
+    for player in (["mpv", "--no-video", "--really-quiet"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"]):
+        try:
+            subprocess.run(player + [str(path)], timeout=30)
+            return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return False
+
+
+# ---------------------------------------------------------------- OpenAI (urllib)
+
+class ApiError(Exception):
+    pass
+
+
+def openai_request(path, body=None, files=None, raw=False, timeout=60):
+    key = api_key()
+    if not key:
+        raise ApiError("OPENAI_API_KEY is missing (put it in the project .env)")
+    url = "https://api.openai.com/v1/" + path
+    headers = {"Authorization": "Bearer " + key}
+    if files is not None:
+        boundary = uuid.uuid4().hex
+        parts = []
+        for k, v in (body or {}).items():
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+        for k, (fname, data, ctype) in files.items():
+            parts.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"; filename="{fname}"\r\n'
+                f'Content-Type: {ctype}\r\n\r\n'.encode() + data + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        payload = b"".join(parts)
+        headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
+    else:
+        payload = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read(20_000_000)
+    except urllib.error.HTTPError as e:
+        detail = e.read(4000).decode("utf-8", "replace")
+        try:
+            detail = json.loads(detail)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        if e.code == 401:
+            detail = "the API key is not valid. Check the project .env."
+        raise ApiError(f"OpenAI {e.code}: {str(detail)[:200]}")
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise ApiError(f"Cannot reach OpenAI: {e}")
+    return data if raw else json.loads(data)
+
+
+def tts_file(text):
+    cfg = config()["openai"]
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    h = hashlib.sha1(f"{cfg['tts_model']}|{cfg['tts_voice']}|{text}".encode()).hexdigest()[:16]
+    path = CACHE_DIR / f"tts-{h}.mp3"
+    if path.exists() and path.stat().st_size > 0:
+        return path
+    audio = openai_request("audio/speech", {
+        "model": cfg["tts_model"],
+        "voice": cfg["tts_voice"],
+        "input": text,
+        "instructions": "Speak as a native Polish speaker: warm, clear and a little slower than normal, like a teacher with a beginner.",
+        "response_format": "mp3",
+    }, raw=True)
+    path.write_bytes(audio)
+    return path
+
+
+def transcribe(wav):
+    cfg = config()["openai"]
+    r = openai_request("audio/transcriptions",
+                       {"model": cfg["transcribe_model"], "language": "pl",
+                        "response_format": "json"},
+                       files={"file": ("answer.wav", Path(wav).read_bytes(), "audio/wav")})
+    return (r.get("text") or "").strip()
+
+
+def norm(s, keep_diacritics=True):
+    s = s.lower()
+    if not keep_diacritics:
+        s = s.replace("ł", "l")
+        s = "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn")
+    return re.sub(r"[^\w\s]", "", s).split()
+
+
+def similarity(a, b):
+    sa = " ".join(norm(a, False))
+    sb = " ".join(norm(b, False))
+    return difflib.SequenceMatcher(None, sa, sb).ratio()
+
+
+def grade(expected, alts, heard, card, kind):
+    """Return a 0-100 score, an SRS rating and a short tip."""
+    targets = [expected] + list(alts)
+    sim = max(similarity(t, heard) for t in targets)
+    local = int(round(sim * 100))
+    cfg = config()["openai"]
+    prompt = {
+        "task": "repeat the phrase" if kind == "new" else "say this English phrase in Polish",
+        "phrase_en": card.get("en", ""),
+        "expected_pl": targets,
+        "transcript_of_what_they_said": heard,
+        "text_similarity": local,
+        "accept_any_name_or_filler": bool(card.get("flex")),
+    }
+    try:
+        r = openai_request("chat/completions", {
+            "model": cfg["grade_model"],
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content":
+                 "You are a Polish teacher for an absolute beginner (A0-A1) whose base language is English, preparing for an exchange semester in Kielce. "
+                 "You get what an automatic Polish transcriber heard when the student tried to say a phrase. "
+                 "Transcription mistakes often reveal pronunciation mistakes (e.g. 'sz' vs 's', 'ł' vs 'l', nasal vowels ę/ą). "
+                 "Be generous with punctuation, capitals and small diacritic differences when meaning and sound are right. "
+                 "Only mention sounds that actually appear in the expected phrase. "
+                 "Reply ONLY with JSON: {\"score\": 0-100, \"rating\": \"good\"|\"hard\"|\"again\", "
+                 "\"feedback\": \"one short, warm, concrete sentence in English: which sound to improve, or specific praise (max 140 characters)\"}. "
+                 "rating=good if a Pole would understand it perfectly, hard if understandable with effort, again if not or if they said something else."},
+                {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
+            ],
+        }, timeout=45)
+        out = json.loads(r["choices"][0]["message"]["content"])
+        score = max(0, min(100, int(out.get("score", local))))
+        rating = out.get("rating") if out.get("rating") in ("good", "hard", "again") else None
+        feedback = str(out.get("feedback", ""))[:200]
+    except (ApiError, KeyError, ValueError, TypeError, IndexError):
+        score, rating, feedback = local, None, ""
+    if rating is None:
+        rating = "good" if score >= 80 else "hard" if score >= 55 else "again"
+    if not feedback:
+        feedback = {"good": "Great! That sounds natural.", "hard": "Almost: listen again and focus on the sounds.",
+                    "again": "Not yet. Listen and repeat slowly."}[rating]
+    return score, rating, feedback
+
+
+# ---------------------------------------------------------------- may we interrupt?
+
+def busy_reason(mode):
+    r = run_quiet(["hyprctl", "activewindow", "-j"])
+    if r and r.returncode == 0:
+        try:
+            w = json.loads(r.stdout or "{}")
+            if w.get("fullscreen", 0):
+                return "fullscreen"
+        except ValueError:
+            pass
+    if mode == "active" and mic_in_use():
+        return "microphone in use (a call?)"
+    return ""
+
+
+def mic_in_use():
+    """True if another app records from a real microphone (monitors such as cava are ignored)."""
+    r = run_quiet(["pactl", "-f", "json", "list", "source-outputs"])
+    s = run_quiet(["pactl", "-f", "json", "list", "sources"])
+    if not r or not s or r.returncode or s.returncode:
+        return False
+    try:
+        outputs = json.loads(r.stdout or "[]")
+        sources = {x["index"]: x for x in json.loads(s.stdout or "[]")}
+    except ValueError:
+        return False
+    for o in outputs:
+        src = sources.get(o.get("source"))
+        if not src or src.get("monitor_source") or str(src.get("name", "")).endswith(".monitor"):
+            continue
+        if (src.get("properties") or {}).get("device.class") == "monitor":
+            continue
+        app = (o.get("properties") or {}).get("application.process.binary", "")
+        if app in ("pw-record", "cava"):
+            continue
+        return True
+    return False
+
+
+# ---------------------------------------------------------------- comandos
+
+def cmd_status(args):
+    with Lock():
+        st = refresh_state()
+    print(json.dumps(st, ensure_ascii=False))
+
+
+def prompt_text(p):
+    if p["kind"] == "new":
+        return f"New phrase: «{p['pl']}»", f"{p['en']}  ·  {p['pron']}"
+    return f"How do you say: «{p['en']}»?", ""
+
+
+def cmd_challenge(args):
+    force = "--force" in args
+    cfg = config()
+    mode = effective_mode(cfg)
+    with Lock():
+        st = read_state()
+        if st.get("pending") and not force:
+            print(json.dumps({"result": "pending"}))
+            return
+        if not force:
+            why = busy_reason(mode)
+            if why:
+                refresh_state({"busy": why})
+                print(json.dumps({"result": "skipped", "reason": why}, ensure_ascii=False))
+                return
+        con = db()
+        try:
+            cid, kind = pick_card(con, cfg)
+            if kind == "new":
+                con.execute("INSERT OR IGNORE INTO cards(id, introduced, due) VALUES(?,?,?)",
+                            (cid, today(), now()))
+                con.commit()
+        finally:
+            con.close()
+        card = card_by_id(cid)
+        pending = dict(card_view(card, cfg), kind=kind, since=now(), revealed=(kind == "new"))
+        st = refresh_state({"pending": pending, "busy": "", "featured": card_view(card, cfg)})
+    title, body = prompt_text(st["pending"])
+    if mode == "active":
+        hint = "Press Super+Alt+P and say it out loud" if st["has_key"] else "Open the widget to practise"
+        body = (body + "\n" if body else "") + hint
+        notify(title, body, actions=[("Listen", [SELF, "say"]), ("Skip", [SELF, "skip"])])
+        chime("message")
+        if kind == "new" and st["has_key"]:
+            try:
+                play(tts_file(st["pending"]["pl"]))
+            except ApiError:
+                pass
+    else:
+        if kind == "new":
+            notify(title, body, actions=[("Got it", [SELF, "rate", "good"]), ("Skip", [SELF, "skip"])])
+        else:
+            notify(title, "Think of it, then check the answer.",
+                   actions=[("Show answer", [SELF, "reveal"]), ("Skip", [SELF, "skip"])])
+    print(json.dumps({"result": "posted", "card": cid, "kind": kind}))
+
+
+def cmd_reveal(args):
+    with Lock():
+        st = read_state()
+        if not st.get("pending"):
+            return
+        st["pending"]["revealed"] = True
+        st = refresh_state({"pending": st["pending"]})
+    p = st["pending"]
+    notify(p["pl"], f"{p['en']}  ·  {p['pron']}",
+           actions=[("Knew it", [SELF, "rate", "good"]), ("Almost", [SELF, "rate", "hard"]),
+                    ("No", [SELF, "rate", "again"])])
+
+
+def apply_rating(cid, kind, rating, score=None, heard=None, mode=None):
+    con = db()
+    try:
+        con.execute("INSERT OR IGNORE INTO cards(id, introduced, due) VALUES(?,?,?)",
+                    (cid, today(), now()))
+        row = con.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+        s = schedule(row, rating)
+        best = max(row["best"] or 0, score or 0)
+        con.execute("UPDATE cards SET reps=?, ease=?, interval=?, lapses=?, due=?, last_seen=?, best=? WHERE id=?",
+                    (s["reps"], s["ease"], s["interval"], s["lapses"], s["due"], now(), best, cid))
+        con.execute("INSERT INTO log VALUES(?,?,?,?,?,?,?,?)",
+                    (now(), today(), cid, kind, rating, score, heard, mode))
+        con.commit()
+    finally:
+        con.close()
+
+
+def cmd_rate(args):
+    rating = args[0] if args else "good"
+    if rating not in ("again", "hard", "good"):
+        sys.exit("rate: again | hard | good")
+    with Lock():
+        st = read_state()
+        p = st.get("pending")
+        if not p:
+            return
+        apply_rating(p["id"], p["kind"], rating, mode=effective_mode(config()))
+        refresh_state({"pending": None, "last_result": {
+            "id": p["id"], "pl": p["pl"], "rating": rating, "score": None, "heard": "",
+            "feedback": "", "at": now()}})
+    dismiss_notification()
+
+
+def cmd_skip(args):
+    with Lock():
+        st = read_state()
+        p = st.get("pending")
+        if p:
+            con = db()
+            con.execute("INSERT INTO log VALUES(?,?,?,?,?,?,?,?)",
+                        (now(), today(), p["id"], "skip", None, None, None, None))
+            con.commit()
+            con.close()
+        refresh_state({"pending": None})
+    dismiss_notification()
+
+
+def cmd_say(args):
+    st = read_state()
+    text = " ".join(args).strip()
+    if not text:
+        p = st.get("pending") or st.get("featured")
+        if not p:
+            return
+        text = p["pl"]
+    try:
+        play(tts_file(text))
+    except ApiError as e:
+        notify("Polski cannot speak yet", str(e))
+        sys.exit(1)
+
+
+def rec_pid_alive():
+    try:
+        pid = int(REC_PID.read_text())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def cmd_rec(args):
+    sub = args[0] if args else "toggle"
+    if sub == "toggle":
+        sub = "stop" if rec_pid_alive() else "start"
+    if sub == "start":
+        rec_start()
+    elif sub == "stop":
+        rec_stop()
+    elif sub == "cancel":
+        rec_kill()
+        with Lock():
+            refresh_state({"recording": False})
+    elif sub == "_autostop":
+        pid = args[1]
+        time.sleep(MAX_REC_SECONDS)
+        try:
+            if REC_PID.read_text().strip() == pid:
+                rec_stop()
+        except OSError:
+            pass
+
+
+def rec_start():
+    if not api_key():
+        notify("API key missing", "Put OPENAI_API_KEY in the project .env to answer out loud.")
+        return
+    with Lock():
+        st = read_state()
+        if not st.get("pending"):
+            # sin reto pendiente: practicar la frase de la barra
+            f = st.get("featured")
+            if not f:
+                return
+            st = refresh_state({"pending": dict(f, kind="review", since=now(), revealed=False)})
+        try:
+            REC_WAV.unlink()
+        except OSError:
+            pass
+        p = subprocess.Popen(["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", str(REC_WAV)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        REC_PID.write_text(str(p.pid))
+        refresh_state({"recording": True, "grading": False})
+    dismiss_notification()
+    chime("audio-volume-change")
+    subprocess.Popen([sys.executable, os.path.realpath(__file__), "rec", "_autostop", str(p.pid)],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def rec_kill():
+    try:
+        pid = int(REC_PID.read_text())
+        os.kill(pid, signal.SIGINT)
+        for _ in range(30):
+            time.sleep(0.05)
+            os.kill(pid, 0)
+    except (OSError, ValueError):
+        pass
+    try:
+        REC_PID.unlink()
+    except OSError:
+        pass
+
+
+def rec_stop():
+    if not REC_PID.exists():
+        return
+    rec_kill()
+    chime("audio-volume-change")
+    with Lock():
+        st = refresh_state({"recording": False, "grading": True})
+    p = st.get("pending")
+    if not p:
+        with Lock():
+            refresh_state({"grading": False})
+        return
+    try:
+        if not REC_WAV.exists() or REC_WAV.stat().st_size < 8000:
+            raise ApiError("I couldn't hear you. Is the microphone working?")
+        heard = transcribe(REC_WAV)
+        card = card_by_id(p["id"])
+        score, rating, feedback = grade(p["pl"], p.get("alts", []), heard, card, p["kind"])
+    except ApiError as e:
+        with Lock():
+            refresh_state({"grading": False, "last_result": {"id": p["id"], "pl": p["pl"], "error": str(e), "at": now()}})
+        notify("Polski: something went wrong", str(e))
+        return
+    with Lock():
+        apply_rating(p["id"], p["kind"], rating, score=score, heard=heard, mode="active")
+        refresh_state({"pending": None, "grading": False, "last_result": {
+            "id": p["id"], "pl": p["pl"], "rating": rating, "score": score,
+            "heard": heard, "feedback": feedback, "at": now()}})
+    icon = {"good": "✓", "hard": "≈", "again": "✗"}[rating]
+    notify(f"{icon} {score}/100  ·  {p['pl']}", f"Heard: «{heard}»\n{feedback}",
+           actions=[("Listen", [SELF, "say", p["pl"]])])
+    try:
+        play(tts_file(p["pl"]))
+    except ApiError:
+        pass
+
+
+def cmd_mode(args):
+    want = args[0] if args else "toggle"
+    cfg = config()
+    if want == "toggle":
+        want = "quiet" if effective_mode(cfg) == "active" else "active"
+    want = {"activo": "active", "discreto": "quiet"}.get(want, want)
+    if want not in ("active", "quiet", "auto"):
+        sys.exit("mode: active | quiet | auto | toggle")
+    save_config_key("mode", want)
+    with Lock():
+        st = refresh_state()
+    print(st["mode"])
+
+
+def cmd_next(args):
+    cfg = config()
+    with Lock():
+        con = db()
+        try:
+            ids = [r["id"] for r in con.execute("SELECT id FROM cards")]
+        finally:
+            con.close()
+        cur = (read_state().get("featured") or {}).get("id")
+        pool = [i for i in ids if i != cur] or [c["id"] for c in deck()[0][:1]]
+        c = card_by_id(random.choice(pool))
+        refresh_state({"featured": card_view(c, cfg)})
+
+
+def cmd_add(args):
+    if len(args) < 2:
+        sys.exit('add "Polish phrase" "English meaning" ["pronunciation"]')
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    custom = load_json(CONFIG_DIR / "custom.json", [])
+    cid = "u-" + hashlib.sha1(args[0].encode()).hexdigest()[:8]
+    custom = [c for c in custom if c["id"] != cid]
+    custom.append({"id": cid, "phase": 9, "pl": args[0], "en": args[1],
+                   "pron": args[2] if len(args) > 2 else "", "custom": True})
+    write_json_atomic(CONFIG_DIR / "custom.json", custom)
+    print(cid)
+
+
+def cmd_stats(args):
+    con = db()
+    try:
+        print(json.dumps(stats(con), ensure_ascii=False, indent=1))
+    finally:
+        con.close()
+
+
+COMMANDS = {
+    "status": cmd_status, "challenge": cmd_challenge, "reveal": cmd_reveal,
+    "rate": cmd_rate, "skip": cmd_skip, "say": cmd_say, "rec": cmd_rec,
+    "mode": cmd_mode, "next": cmd_next, "add": cmd_add, "stats": cmd_stats,
+}
+
+
+def main():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        print(__doc__)
+        sys.exit(0 if len(sys.argv) < 2 else 2)
+    COMMANDS[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()

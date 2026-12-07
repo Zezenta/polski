@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "zezenta.polski",
+  "name": "Polski",
+  "version": "0.1.0",
+  "author": "zezenta",
+  "description": "Learn Polish a few seconds at a time: a phrase in the bar and spoken micro-challenges",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Polski",
+    "description": "Polish phrase of the moment and spaced-repetition micro-challenges",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
