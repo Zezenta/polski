@@ -57,11 +57,12 @@ BarWidget {
   }
 
   readonly property string barLabel: {
+    // Kept short on purpose: the bar is shared, and the card has the details.
     if (recording) return "󰍬 " + strings.t("bar.recording")
-    if (grading) return "󰔟 " + strings.t("bar.checking")
-    if (isLearn) return "󰗊 " + strings.t("bar.repeat").arg(shortText(pending.pl, 18))
-    if (isQuiz) return "󰗊 " + strings.t("bar.quiz").arg(shortText(pending.en, 18))
-    return "󰗊 " + (featured ? shortText(featured.pl, 22) : "")
+    if (grading) return "󰔟"
+    if (isLearn) return "󰗊 " + strings.t("bar.repeat")
+    if (isQuiz) return "󰗊 " + strings.t("bar.quiz")
+    return "󰗊 " + (featured ? shortText(featured.pl, 16) : "")
   }
 
   FileView {
