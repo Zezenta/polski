@@ -565,8 +565,8 @@ def cmd_status(args):
 
 def prompt_text(p):
     if p["kind"] == "new":
-        return f"New phrase: «{p['pl']}»", f"{p['en']}  ·  {p['pron']}"
-    return f"How do you say: «{p['en']}»?", ""
+        return f"Repeat after me: «{p['pl']}»", f"Means: {p['en']}\nSounds like: {p['pron']}"
+    return f"Quiz: say «{p['en']}» in Polish", ""
 
 
 def cmd_challenge(args):
@@ -598,7 +598,12 @@ def cmd_challenge(args):
         st = refresh_state({"pending": pending, "busy": "", "featured": card_view(card, cfg)})
     title, body = prompt_text(st["pending"])
     if mode == "active":
-        hint = "Press Super+Alt+P and say it out loud" if st["has_key"] else "Open the widget to practise"
+        if not st["has_key"]:
+            hint = "Click the Polski widget in the bar to practise."
+        elif kind == "new":
+            hint = "Press Super+Alt+P, say it out loud, then press Super+Alt+P again."
+        else:
+            hint = "Press Super+Alt+P, say it in Polish, then press Super+Alt+P again."
         body = (body + "\n" if body else "") + hint
         notify(title, body, actions=[("Listen", [SELF, "say"]), ("Skip", [SELF, "skip"])])
         chime("message")
@@ -611,7 +616,7 @@ def cmd_challenge(args):
         if kind == "new":
             notify(title, body, actions=[("Got it", [SELF, "rate", "good"]), ("Skip", [SELF, "skip"])])
         else:
-            notify(title, "Think of it, then check the answer.",
+            notify(title, "Think of the Polish, then press Show answer.",
                    actions=[("Show answer", [SELF, "reveal"]), ("Skip", [SELF, "skip"])])
     print(json.dumps({"result": "posted", "card": cid, "kind": kind}))
 
@@ -624,9 +629,9 @@ def cmd_reveal(args):
         st["pending"]["revealed"] = True
         st = refresh_state({"pending": st["pending"]})
     p = st["pending"]
-    notify(p["pl"], f"{p['en']}  ·  {p['pron']}",
-           actions=[("Knew it", [SELF, "rate", "good"]), ("Almost", [SELF, "rate", "hard"]),
-                    ("No", [SELF, "rate", "again"])])
+    notify(f"Answer: {p['pl']}", f"Means: {p['en']}\nSounds like: {p['pron']}\nDid you know it?",
+           actions=[("I knew it", [SELF, "rate", "good"]), ("Almost", [SELF, "rate", "hard"]),
+                    ("I didn't", [SELF, "rate", "again"])])
 
 
 def apply_rating(cid, kind, rating, score=None, heard=None, mode=None):
@@ -792,7 +797,7 @@ def rec_stop():
             "id": p["id"], "pl": p["pl"], "rating": rating, "score": score,
             "heard": heard, "feedback": feedback, "at": now()}})
     icon = {"good": "✓", "hard": "≈", "again": "✗"}[rating]
-    notify(f"{icon} {score}/100  ·  {p['pl']}", f"Heard: «{heard}»\n{feedback}",
+    notify(f"{icon} {score}/100 · {p['pl']}", f"The AI heard: «{heard}»\nTip: {feedback}\nNow listen to how it should sound.",
            actions=[("Listen", [SELF, "say", p["pl"]])])
     try:
         play(tts_file(p["pl"]))
